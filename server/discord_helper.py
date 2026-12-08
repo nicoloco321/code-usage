@@ -15,6 +15,10 @@ of your own (see SETUP below), keeps its ID and secret, and Discord's tokens,
 in ~/.config/claude-display/discord.json (%APPDATA%\\claude-display\\discord.json
 on Windows), and Discord asks you, once, to Authorize it.
 
+On Windows the tray helper (windows/claude_tray.py) runs this itself, with
+DiscordHelper below, whenever the display has a Discord screen: set the app
+up from its menu. Elsewhere, or to try it out:
+
     python3 server/discord_helper.py --host 192.168.1.42
     python3 server/discord_helper.py              # again: same display as last time
     python3 server/discord_helper.py --setup      # type in a new Client ID and Secret
@@ -55,14 +59,26 @@ CONFIG_DIR = (os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
               if os.name == "nt" else os.path.expanduser("~/.config/claude-display"))
 CONFIG = os.path.join(CONFIG_DIR, "discord.json")
 HELPER = "windows" if os.name == "nt" else "mac" if sys.platform == "darwin" else "linux"
-SETUP = """Discord only talks to an app it knows. Make one, in a minute:
+PORTAL = "https://discord.com/developers/applications"
+SETUP = f"""Discord only talks to an app it knows. Make one, in a minute:
 
-  1. Go to https://discord.com/developers/applications and press New Application
+  1. Go to {PORTAL} and press New Application
      (call it anything, say "Desk display").
   2. Open OAuth2. Copy the Client ID. Press Reset Secret and copy the Client Secret.
   3. Still in OAuth2, under Redirects, add  http://localhost  and Save Changes.
 
 Then paste the two here. Discord asks you once, in its own window, to Authorize it."""
+# What to do when Discord needs you, as the screen's note says it (48 characters at most):
+# the command line's way, and the tray's.
+HINTS = {
+    "cli": {"id": "check the Client ID: --setup", "secret": "check the Client Secret: --setup",
+            "denied": "you said no in Discord: run me again", "timeout": "no answer in Discord: run me again",
+            "redirect": "add http://localhost to the app's Redirects"},
+    "tray": {"id": "check the Client ID: the tray's Set up Discord", "secret": "check the Secret: the tray's Set up Discord",
+             "denied": "you said no in Discord: Sign in, in the tray", "timeout": "no answer in Discord: Sign in, in the tray",
+             "redirect": "add http://localhost to the app's Redirects"},
+}
+QUIET = ("off", "setup", "signed_out")  # phases in which nothing goes to the display
 
 HEARTBEAT = 10       # s: the state goes to the display at least this often
 PUSH_GAP = 0.15      # s: and at most this often (talking starts and stops quickly)
@@ -95,7 +111,37 @@ class OAuthError(Exception):
     """Discord's token endpoint said no."""
 
 
+class NeedsYou(Exception):
+    """Trying again won't help until you do something: the kind of thing
+    ("id", "secret", "denied", "timeout" or "redirect"), and Discord's word."""
+
+    def __init__(self, kind, why):
+        super().__init__(why)
+        self.kind = kind
+
+
 # ---------------------------------------------------------------- settings
+
+_config_lock = threading.Lock()
+
+
+def has_app(cfg):
+    return bool(cfg.get("client_id") and cfg.get("client_secret"))
+
+
+def update_config(**changes):
+    """Change some of discord.json's keys (None takes one out), leaving the
+    rest as they are on disk: the tray's menu and the helper both write it."""
+    with _config_lock:
+        cfg = load_config()
+        for key, value in changes.items():
+            if value is None:
+                cfg.pop(key, None)
+            else:
+                cfg[key] = value
+        save_config(cfg)
+        return cfg
+
 
 def load_config():
     try:
@@ -245,10 +291,12 @@ class Pipe:
 
 
 class RPC:
-    """Discord's local RPC: commands, their answers, and the events in between."""
+    """Discord's local RPC: commands, their answers, and the events in between.
+    Setting `halt` drops it: whatever's waiting on Discord raises Closed."""
 
-    def __init__(self, client_id):
+    def __init__(self, client_id, halt=None):
         self.client_id = client_id
+        self.halt = halt or threading.Event()
         self.pipe = Pipe()
         self.events = deque()  # dispatches that came while waiting for an answer
 
@@ -256,7 +304,7 @@ class RPC:
         self.pipe.open()
         self.pipe.send(HANDSHAKE, {"v": 1, "client_id": self.client_id})
         while True:
-            frame = self.pipe.read(10)
+            frame = self.read(10)
             if frame is None:
                 raise Closed("Discord didn't answer")
             op, data = self._check(*frame)
@@ -265,6 +313,17 @@ class RPC:
 
     def close(self):
         self.pipe.close()
+
+    def read(self, timeout):
+        """The pipe's next frame, a half second at a time, so a halt is heard."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if self.halt.is_set():
+                raise Closed("stopped")
+            left = deadline - time.monotonic()
+            frame = self.pipe.read(max(0.0, min(0.5, left)))
+            if frame is not None or left <= 0.5:
+                return frame
 
     def _check(self, op, data):
         if op == CLOSE:
@@ -283,7 +342,7 @@ class RPC:
         self.pipe.send(FRAME, msg)
         deadline = time.monotonic() + timeout
         while True:
-            frame = self.pipe.read(max(0.0, deadline - time.monotonic()))
+            frame = self.read(max(0.0, deadline - time.monotonic()))
             if frame is None:
                 raise RPCError(f"no answer to {cmd}")
             op, data = self._check(*frame)
@@ -307,7 +366,7 @@ class RPC:
     def next_event(self, timeout):
         if self.events:
             return self.events.popleft()
-        frame = self.pipe.read(timeout)
+        frame = self.read(timeout)
         if frame is None:
             return None
         op, data = self._check(*frame)
@@ -353,7 +412,7 @@ def sign_in(rpc, cfg, say):
     if tok.get("access_token") and tok.get("expires_at", 0) - time.time() < 86400 and tok.get("refresh_token"):
         try:
             tok = cfg["token"] = refresh(cfg, tok)
-            save_config(cfg)
+            update_config(token=tok)
             log.info("discord: refreshed the sign-in")
         except OAuthError as e:
             log.info("discord: couldn't refresh the sign-in (%s): asking again", e)
@@ -377,9 +436,19 @@ def sign_in(rpc, cfg, say):
                 log.info("discord: Discord won't give this app %s (%s): trying without", optional[0], e)
                 scopes.remove(optional[0])
                 continue
+            if "denied" in str(e).lower():
+                raise NeedsYou("denied", str(e)) from None
+            if str(e).startswith("no answer"):  # (Discord's window waited AUTHORIZE_SECS for you)
+                raise NeedsYou("timeout", str(e)) from None
             raise
-    tok = cfg["token"] = exchange(cfg, code)
-    save_config(cfg)
+    try:
+        tok = cfg["token"] = exchange(cfg, code)
+    except OAuthError as e:
+        why = str(e).lower()
+        if "client" in why or "redirect" in why:
+            raise NeedsYou("secret" if "client" in why else "redirect", str(e)) from None
+        raise
+    update_config(token=tok)
     log.info("discord: signed in")
     return rpc.call("AUTHENTICATE", {"access_token": tok["access_token"]})
 
@@ -431,6 +500,7 @@ def plain(msg, names):
         e = msg["embeds"][0] if isinstance(msg["embeds"][0], dict) else {}
         s = " ".join(str(e.get("title") or e.get("description") or "[embed]").split())
     return (" ".join([s] + extra).strip() or "...")[:300]
+
 
 
 class Watcher:
@@ -581,7 +651,7 @@ class Watcher:
         else:
             self.notes.pop("messages", None)
         self.cfg["last_server"] = gid
-        save_config(self.cfg)
+        update_config(last_server=gid)
         log.info("discord: showing %s: %d text channels, %d messages", self.server["name"], len(text),
                  len(self.messages))
 
@@ -659,14 +729,18 @@ class Watcher:
 class Display:
     """Posts the latest state to the display's Discord screen, from a thread
     of its own: right away when it changes (PUSH_GAP apart at most), and every
-    HEARTBEAT s regardless. Its answers say what the screen's settings want."""
+    HEARTBEAT s regardless; nothing while the state's None. Its answers say
+    what the screen's settings want. `address` gives the display's (host,
+    port), asked each time, so the tray can move it."""
 
-    def __init__(self, host, port, dump=False):
-        self.host, self.port, self.dump = host, port, dump
-        self.ip = None  # resolved once (mDNS is slow), again after a failure
+    def __init__(self, address, dump=False):
+        self.address, self.dump = address, dump
+        self.host, self.port = address()
+        self.ip = None  # resolved once (mDNS is slow), again after a failure or a move
         self.lock = threading.Lock()
         self.latest = None
         self.changed = threading.Event()
+        self.stopping = threading.Event()
         self.want = {"server": "", "channels": []}
         self.want_version = 0
         self.trouble = None  # what went wrong last, so it's logged once, not every 10 s
@@ -680,17 +754,21 @@ class Display:
                 self.changed.set()
 
     def start(self):
-        threading.Thread(target=self.run, daemon=True, name="display").start()
+        threading.Thread(target=self.run, daemon=True, name="discord-display").start()
+
+    def stop(self):
+        self.stopping.set()
+        self.changed.set()
 
     def run(self):
         sent_at = 0.0
-        while True:
+        while not self.stopping.is_set():
             self.changed.wait(HEARTBEAT)
             time.sleep(max(0.0, PUSH_GAP - (time.monotonic() - sent_at)))
             self.changed.clear()
             with self.lock:
                 state = self.latest
-            if state is None:
+            if state is None or self.stopping.is_set():
                 continue
             sent_at = time.monotonic()
             if self.dump:
@@ -710,6 +788,9 @@ class Display:
     def post(self, state):
         """Send it; how long to wait before trying again if it didn't go."""
         try:
+            if (self.host, self.port) != self.address():
+                self.host, self.port = self.address()
+                self.ip, self.trouble = None, None
             if self.ip is None:
                 self.ip = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
             req = urllib.request.Request(f"http://{self.ip}:{self.port}/discord/state", data=self.body(state),
@@ -749,7 +830,154 @@ def waiting_state(phase, note):
 
 # ---------------------------------------------------------------- running it
 
+class DiscordHelper:
+    """Discord's side of the display's Discord screen, in two threads of its
+    own: one talks to Discord, the other to the display. The Windows tray
+    runs one, switched on while the display has a Discord screen; main()
+    runs one for the command line.
+
+    It says nothing to the display until this computer has a Discord app set
+    up and isn't signed out, so a helper on another computer can feed the
+    screen instead. When Discord needs you (a wrong Client ID, Authorize
+    turned down...) it waits, saying why, until set_app() or sign_in()."""
+
+    def __init__(self, address, hints="cli", dump=False):
+        self.display = Display(address, dump)
+        self.hints = HINTS[hints]
+        self.enabled = threading.Event()   # the display has a Discord screen
+        self.stopping = threading.Event()
+        self.wake = threading.Event()      # look again now: set up, signed in or out, switched on or off
+        self.halt = threading.Event()      # drop the connection to Discord we have
+        self.phase, self.note = "off", ""  # what the screen's told (QUIET: nothing)
+        self.waiting = None                # the NeedsYou kind it's waiting on you for
+        cfg = load_config()
+        self.set_up, self.signed_out = has_app(cfg), bool(cfg.get("signed_out"))
+        self.watcher = None                # while signed in
+
+    # -- for the tray
+    def start(self):
+        self.display.start()
+        threading.Thread(target=self.run, daemon=True, name="discord").start()
+
+    def stop(self):
+        self.stopping.set()
+        self.kick()
+        self.display.stop()
+
+    def set_enabled(self, on):
+        if on != self.enabled.is_set():
+            (self.enabled.set if on else self.enabled.clear)()
+            self.kick()
+
+    def set_app(self, client_id, secret=None):
+        """A new Client ID (and Secret; None keeps the saved one): sign in with it."""
+        cfg = load_config()
+        update_config(client_id=client_id, client_secret=secret or cfg.get("client_secret"), signed_out=None,
+                      token=None if client_id != cfg.get("client_id") else cfg.get("token"))
+        self.set_up, self.signed_out = True, False
+        self.kick()
+
+    def sign_in(self):
+        update_config(signed_out=None)
+        self.signed_out = False
+        self.kick()
+
+    def sign_out(self):
+        """Forget Discord's tokens, and say nothing to the display until sign_in()."""
+        update_config(token=None, signed_out=True)
+        self.signed_out = True
+        self.kick()
+
+    def kick(self):
+        self.halt.set()
+        self.wake.set()
+
+    def summary(self):
+        """How it's going, a line or two for the tray's menu."""
+        w = self.watcher
+        if self.phase == "ok" and w:
+            lines = [f"Signed in as {w.me['name']}"]
+            if w.voice:
+                lines.append(f"In {w.voice['name']}" + (f" ({w.voice['guild']})" if w.voice["guild"] else ""))
+            elif w.server:
+                lines.append(f"Showing {w.server['name'] or 'a server'}")
+            note = next(iter(w.notes.values()), "")
+            return lines + ([note[:1].upper() + note[1:]] if note else [])
+        note = {"off": "Off", "setup": "Not set up on this PC", "signed_out": "Signed out"}.get(self.phase, self.note)
+        return [note[:1].upper() + note[1:]]
+
+    # -- its threads
+    def say(self, phase, note, waiting=None):
+        self.phase, self.note, self.waiting = phase, note, waiting
+        self.display.put(None if phase in QUIET else waiting_state(phase, note))
+
+    def pause(self, secs=None):
+        """Wait secs (None: until something changes), or until something changes."""
+        end = None if secs is None else time.monotonic() + secs
+        while not self.wake.is_set() and not self.stopping.is_set():
+            left = 1.0 if end is None else min(1.0, end - time.monotonic())
+            if left <= 0:
+                return
+            self.wake.wait(left)
+
+    def run(self):
+        gone_logged = False
+        while not self.stopping.is_set():
+            self.wake.clear()
+            self.halt.clear()
+            cfg = load_config()
+            self.set_up, self.signed_out = has_app(cfg), bool(cfg.get("signed_out"))
+            if not self.enabled.is_set() or not self.set_up or self.signed_out:
+                self.say("off" if not self.enabled.is_set() else "setup" if not self.set_up else "signed_out", "")
+                self.pause()
+                continue
+            rpc = RPC(cfg["client_id"], self.halt)
+            wait = 0  # s before trying again; None: until something changes
+            try:
+                self.say("connecting", "talking to Discord...")
+                rpc.connect()
+                gone_logged = False
+                auth = sign_in(rpc, cfg, self.say)
+                log.info("discord: signed in as %s", person(auth.get("user")))
+                self.watcher = Watcher(rpc, self.display, auth, cfg)
+                self.phase, self.note, self.waiting = "ok", "", None
+                self.watcher.run()
+            except Closed as e:
+                if not self.halt.is_set():  # (if we dropped it, look again straight away)
+                    if not gone_logged:
+                        log.info("discord: %s - looking for it every %d s", e, RETRY_SECS)
+                        gone_logged = True
+                    self.say("closed", "Discord isn't running")
+                    wait = RETRY_SECS
+            except NeedsYou as e:
+                wait = self.stuck(e.kind, e)
+            except RPCError as e:
+                if e.code in (4000, 4007):  # (Discord doesn't know the Client ID)
+                    wait = self.stuck("id", e)
+                else:
+                    log.warning("discord: Discord said: %s (%s)", e, e.code)
+                    self.say("error", f"Discord said: {e}"[:48])
+                    wait = 15
+            except OAuthError as e:
+                log.warning("discord: signing in failed: %s", e)
+                self.say("error", f"sign-in failed: {e}"[:48])
+                wait = 60
+            finally:
+                rpc.close()
+                self.watcher = None
+            if wait != 0:
+                self.pause(wait)
+        self.display.put(None)
+
+    def stuck(self, kind, why):
+        """Discord needs you: say what to do, and wait until something changes."""
+        log.warning("discord: %s - waiting for you", why)
+        self.say("error", self.hints[kind], waiting=kind)
+        return None
+
+
 def ask_app(cfg):
+    """The Discord app's Client ID and Secret, typed in: (id, secret)."""
     if not sys.stdin.isatty():
         sys.exit(f"No Discord app set up yet: run this once in a terminal, or put client_id and "
                  f"client_secret in {CONFIG}")
@@ -760,9 +988,7 @@ def ask_app(cfg):
     secret = ""
     while not secret:
         secret = getpass.getpass("Client Secret (it isn't shown as you type): ").strip()
-    if cfg.get("client_id") != cid:
-        cfg.pop("token", None)
-    cfg.update(client_id=cid, client_secret=secret)
+    return cid, secret
 
 
 def main():
@@ -779,53 +1005,22 @@ def main():
 
     cfg = load_config()
     if args.forget:
-        cfg.pop("token", None)
-        save_config(cfg)
+        update_config(token=None)
         print("Forgot Discord's sign-in: next time, Discord asks you to Authorize again.")
         return
-    if args.setup or not cfg.get("client_id") or not cfg.get("client_secret"):
-        ask_app(cfg)
-    cfg["host"] = args.host or cfg.get("host") or "claude-display.local"
-    cfg["port"] = args.port or cfg.get("port") or 8080
-    save_config(cfg)
+    app = {}
+    if args.setup or not has_app(cfg):
+        cid, secret = ask_app(cfg)
+        app = dict(client_id=cid, client_secret=secret, token=None if cid != cfg.get("client_id") else cfg.get("token"))
+    # (running this is signing in: even if the tray's Sign out was the last word)
+    cfg = update_config(host=args.host or cfg.get("host") or "claude-display.local",
+                        port=args.port or cfg.get("port") or 8080, signed_out=None, **app)
 
-    display = Display(cfg["host"], cfg["port"], dump=args.dump)
-    display.start()
-
-    def say(phase, note):
-        display.put(waiting_state(phase, note))
-
+    helper = DiscordHelper(lambda: (cfg["host"], cfg["port"]), hints="cli", dump=args.dump)
+    helper.enabled.set()
+    helper.display.start()
     log.info("discord: helper for the display at %s:%s", cfg["host"], cfg["port"])
-    gone_logged = False
-    while True:
-        rpc = RPC(cfg["client_id"])
-        try:
-            say("connecting", "talking to Discord...")
-            rpc.connect()
-            gone_logged = False
-            auth = sign_in(rpc, cfg, say)
-            log.info("discord: signed in as %s", person(auth.get("user")))
-            Watcher(rpc, display, auth, cfg).run()
-        except Closed as e:
-            if not gone_logged:
-                log.info("discord: %s - looking for it every %d s", e, RETRY_SECS)
-                gone_logged = True
-            say("closed", "Discord isn't running")
-            time.sleep(RETRY_SECS)
-        except RPCError as e:
-            log.warning("discord: Discord said: %s (%s)", e, e.code)
-            hint = ("check the Client ID: --setup" if e.code in (4000, 4007) else
-                    "you said no in Discord: run me again" if "denied" in str(e).lower() else f"Discord said: {e}")
-            say("error", hint[:48])
-            time.sleep(15 if e.code not in (4000, 4007) else 60)
-        except OAuthError as e:
-            log.warning("discord: signing in failed: %s", e)
-            why = str(e).lower()
-            say("error", "check the Client Secret: --setup" if "client" in why else
-                "add http://localhost to the app's Redirects" if "redirect" in why else f"sign-in failed: {e}"[:48])
-            time.sleep(60)
-        finally:
-            rpc.close()
+    helper.run()
 
 
 if __name__ == "__main__":

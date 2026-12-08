@@ -390,7 +390,7 @@ Some to start with:
 | [Zoom](https://debian.tail4287f.ts.net/#/screen/zoom), [Teams](https://debian.tail4287f.ts.net/#/screen/teams), [Meet](https://debian.tail4287f.ts.net/#/screen/meet) | the call's buttons, and hold to talk | the tray helper or DeskSwitch on the computer with the call (see [Meeting controls](#meeting-controls-zoom-teams-meet)) |
 | [DC Metro](https://debian.tail4287f.ts.net/#/screen/metro) | every WMATA train on a live map, and your next trains | a free WMATA key |
 | [E*TRADE](https://debian.tail4287f.ts.net/#/screen/etrade) | today's gain or loss, and how each holding moved | an E*TRADE API key and a one-time login, or holdings you list |
-| [Discord](https://debian.tail4287f.ts.net/#/screen/discord) | your alerts, your server's messages by #channel, and who's talking in your voice channel | the [Discord helper](#discord-helper) on the computer with Discord |
+| [Discord](https://debian.tail4287f.ts.net/#/screen/discord) | your alerts, your server's messages by #channel, and who's talking in your voice channel | the tray helper on Windows, or the [Discord helper](#discord-helper), on the computer with Discord |
 
 There's also weather, a world clock, a countdown, crypto prices and Hacker
 News, and you can write your own in Python and publish it from the browser,
@@ -474,6 +474,10 @@ Windows notification area, next to the clock:
 - **Meeting controls**, when the display has the Screen Market's Zoom,
   Microsoft Teams or Google Meet screen: see
   [Meeting controls](#meeting-controls-zoom-teams-meet) below.
+- **Discord**, when the display has the Screen Market's Discord screen: the
+  tray is its [Discord helper](#discord-helper) too. **Set up Discord
+  app...** in the menu takes your Discord app, and the menu says how it's
+  going (signed in, your voice channel) under **Discord**.
 
 It reads everything from the display's `GET /usage` (the Claude Usage
 screen answers it on the Pi), so the PC needs no Anthropic login and adds no
@@ -638,9 +642,10 @@ The Screen Market's **Discord** screen shows your Discord alerts, what's being
 said in your server (each message with its #channel), and your voice channel
 with a green ring round whoever's talking. The display only draws it:
 [server/discord_helper.py](server/discord_helper.py), on the computer with
-Discord (Mac, Windows or Linux, plain Python 3), reads Discord's own local RPC,
-the way Discord's StreamKit overlays do, and posts what it hears to
-`POST /discord/state` on the display.
+Discord, reads Discord's own local RPC, the way Discord's StreamKit overlays
+do, and posts what it hears to `POST /discord/state` on the display. On
+Windows the [tray helper](#windows-tray-helper) runs it for you; on a Mac or
+Linux it's plain Python 3, with nothing to install.
 
 Discord only talks to an app it knows, so you make one, once:
 
@@ -648,8 +653,20 @@ Discord only talks to an app it knows, so you make one, once:
    **New Application** (any name).
 2. Under **OAuth2**, copy the **Client ID**, press **Reset Secret** and copy
    the **Client Secret**, and add `http://localhost` under **Redirects**.
-3. Run the helper with the display's address. It asks for the two, and
-   Discord asks you once, in its own window, to **Authorize** it:
+3. Give the helper the two, and Discord asks you once, in its own window, to
+   **Authorize** it.
+
+**On Windows**, pick **Set up Discord app...** in the tray's menu (it's there
+while the display has the Discord screen), paste the two, and **Save**.
+That's all: the tray talks to Discord whenever the screen's installed, and
+stops when it isn't. Its menu shows how it's going under **Discord**, and
+pops up a notification when Discord needs you. **Sign out of Discord** stops
+this PC feeding the screen (say, if Discord's on another computer), until
+you **Sign in to Discord** again. Until you set it up, the tray leaves the
+screen alone, so a helper on another computer can feed it.
+
+**On a Mac or Linux**, run the helper with the display's address. It asks
+for the two:
 
 ```sh
 python3 server/discord_helper.py --host 192.168.1.42
@@ -659,9 +676,9 @@ python3 server/discord_helper.py --dump     # print what it would send, send not
 
 It keeps the app's ID and secret, and Discord's tokens, in
 `~/.config/claude-display/discord.json` (`%APPDATA%\claude-display` on
-Windows). `--setup` asks for a new ID and secret; `--forget` signs out.
-Discord only lets the app's own developers use one it hasn't approved, which
-is you. The messages come from your voice channel's server, or the one you
+Windows, shared with the tray). `--setup` asks for a new ID and secret;
+`--forget` signs out. Discord only lets the app's own developers use one it
+hasn't approved, which is you. The messages come from your voice channel's server, or the one you
 name in the screen's settings when you're not in voice.
 
 ## Customizing

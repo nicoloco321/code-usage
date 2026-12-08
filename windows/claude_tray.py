@@ -15,6 +15,11 @@ helper - that sits next to the clock and:
     tray adds what hooks can't see - Esc interrupts and very long tool runs.
     Without hooks it falls back to guessing from transcript writes, like
     server/beacon.py
+  - presses the buttons of the display's Zoom, Teams and Meet screens in
+    the call on this PC (meetings.py)
+  - feeds the display's Discord screen from Discord on this PC: your alerts,
+    your server's messages, who's talking in your voice channel
+    (server/discord_helper.py, set up from the menu)
   - can start itself with Windows
 
 Everything comes from the display itself (GET /usage), so there's no Anthropic
@@ -66,6 +71,10 @@ try:
     import meetings  # the display's Meet, Zoom and Teams screens press their buttons through it
 except ImportError:
     meetings = None
+try:
+    import discord_helper  # the display's Discord screen hears from this PC's Discord through it
+except ImportError:
+    discord_helper = None
 
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "claude-display")
 SETTINGS_PATH = os.path.join(APP_DIR, "tray.json")
@@ -203,6 +212,55 @@ def set_startup(enabled):
                 pass
 
 
+def discord_app_dialog(client_id, has_secret):
+    """Asks for the Discord app's Client ID and Secret: (id, secret), or None
+    if you cancel. A blank secret (None) keeps the saved one, for the same ID."""
+    import tkinter as tk
+    from tkinter import ttk
+    result = []
+    root = tk.Tk()
+    root.title("Discord for the display")
+    root.attributes("-topmost", True)
+    root.resizable(False, False)
+    frame = ttk.Frame(root, padding=16)
+    frame.pack(fill="both")
+    ttk.Label(frame, text=discord_helper.SETUP, justify="left").grid(row=0, column=0, columnspan=2, sticky="w")
+    link = tk.Label(frame, text="Open the Discord Developer Portal", fg="#3366cc", cursor="hand2")
+    link.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 12))
+    link.bind("<Button-1>", lambda _e: webbrowser.open(discord_helper.PORTAL))
+    cid, secret = tk.StringVar(value=client_id), tk.StringVar()
+    ttk.Label(frame, text="Client ID").grid(row=2, column=0, sticky="w", padx=(0, 10))
+    id_entry = ttk.Entry(frame, textvariable=cid, width=44)
+    id_entry.grid(row=2, column=1, sticky="we", pady=3)
+    ttk.Label(frame, text="Client Secret").grid(row=3, column=0, sticky="w", padx=(0, 10))
+    ttk.Entry(frame, textvariable=secret, width=44, show="•").grid(row=3, column=1, sticky="we", pady=3)
+    if has_secret:
+        ttk.Label(frame, text="Leave the secret blank to keep the one saved.",
+                  foreground="#777777").grid(row=4, column=1, sticky="w")
+    error = ttk.Label(frame, text="", foreground="#c0392b")
+    error.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+    def ok(_e=None):
+        c, s = cid.get().strip(), secret.get().strip()
+        if not c.isdigit():
+            error.config(text="The Client ID is a long number: copy it from OAuth2.")
+        elif not s and not (has_secret and c == client_id):
+            error.config(text="Paste the Client Secret too: Reset Secret, in OAuth2, shows it.")
+        else:
+            result.append((c, s or None))
+            root.destroy()
+
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=6, column=0, columnspan=2, sticky="e", pady=(10, 0))
+    ttk.Button(buttons, text="Save", command=ok, default="active").pack(side="left", padx=(0, 6))
+    ttk.Button(buttons, text="Cancel", command=root.destroy).pack(side="left")
+    root.bind("<Return>", ok)
+    root.bind("<Escape>", lambda _e: root.destroy())
+    root.after(50, lambda: (root.lift(), id_entry.focus_force()))
+    root.mainloop()
+    return result[0] if result else None
+
+
 # ---- time formatting (same rules as the display)
 
 _ISO = re.compile(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d)(?:\.\d+)?)?"
@@ -324,6 +382,10 @@ class TrayApp:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.meetings = meetings and meetings.MeetingHelper(
             lambda: (self.settings["host"], self.settings["port"]))
+        self.discord = discord_helper and discord_helper.DiscordHelper(
+            lambda: (self.settings["host"], self.settings["port"]), hints="tray")
+        self.discord_screen = False  # the display has a Discord screen (switched on)
+        self.discord_seen = None     # the Discord helper's (phase, waiting) we last told you about
         self.icon = pystray.Icon("claude-display", draw_icon(settings["icon"], None, False, 0),
                                  "Claude display", menu=self.build_menu())
 
@@ -351,11 +413,14 @@ class TrayApp:
             code, body = self.request("/usage")
             screens, no_usage = ESP32_SCREENS, False
             scode, sbody = self.request("/screens")
+            discord_on = False if scode == 404 else None  # (the ESP32 has no Discord screen; None: can't tell)
             if scode == 200:  # the Pi app: its screens come from the Screen Market
                 info = json.loads(sbody)
                 # read every poll, so a screen installed from the market shows up here
                 screens = [(s["id"], f"{s.get('icon') or ''} {s['name']}".strip())
                            for s in info.get("installed") or [] if s.get("ready", True)]
+                discord_on = any(s.get("id") == "discord" and s.get("enabled", True)
+                                 for s in info.get("installed") or [])
             if code == 200:
                 data, legacy = json.loads(body), False
                 mode = data.get("mode")
@@ -380,6 +445,10 @@ class TrayApp:
             self.data, self.mode, self.legacy = data, mode, legacy
             self.screens, self.no_usage = screens, no_usage
             self.online, self.failures = True, 0
+            if discord_on is not None:
+                self.discord_screen = discord_on
+        if self.discord and discord_on is not None:
+            self.discord.set_enabled(discord_on)  # (talks to Discord only while there's a screen for it)
 
     def post_async(self, path, on_status=None):
         """POST from a worker thread - menu callbacks run on the UI thread."""
@@ -436,6 +505,42 @@ class TrayApp:
                 self.send_beacon(False)
             self.next_beacon = now + IDLE_CHECK_SECS
 
+    # -- the display's Discord screen
+    def discord_key(self):
+        d = self.discord
+        return (d.phase, d.waiting, d.set_up, d.signed_out, tuple(d.summary())) if d else ()
+
+    def discord_tick(self):
+        """A notification when Discord needs you, or when it's sorted."""
+        d = self.discord
+        if not d:
+            return
+        seen, self.discord_seen = self.discord_seen, (d.phase, d.waiting)
+        if seen == self.discord_seen:
+            return
+        if d.phase == "setup" and not self.settings.get("discord_hint"):
+            self.settings["discord_hint"] = True  # (once: Discord may be on another computer)
+            save_settings(self.settings)
+            self.notify("The display has a Discord screen. To feed it from Discord on this PC, "
+                        "pick Set up Discord app... in this menu.")
+        elif d.phase == "authorize":
+            self.notify("Discord is asking you to Authorize your app for the display: "
+                        "look for its window.")
+        elif d.waiting:
+            self.notify({
+                "id": "Discord doesn't know that Client ID. Check it with Set up Discord app... "
+                      "in this menu.",
+                "secret": "Discord turned down the Client Secret. Check it with Set up Discord "
+                          "app... in this menu.",
+                "denied": "You said no in Discord. To try again, pick Sign in to Discord in this menu.",
+                "timeout": "Discord's Authorize window went unanswered. To try again, pick Sign in "
+                           "to Discord in this menu.",
+                "redirect": "Add http://localhost under Redirects in your Discord app's OAuth2 "
+                            "settings, then pick Sign in to Discord in this menu.",
+            }.get(d.waiting, f"Discord: {d.note}"))
+        elif d.phase == "ok" and seen and seen[0] == "authorize":
+            self.notify("Signed in to Discord: the display's Discord screen follows it now.")
+
     # -- what we show
     def thinking(self):
         return self.local_working or (self.online and bool(self.data and self.data.get("thinking")))
@@ -490,7 +595,8 @@ class TrayApp:
                         self.mode, tuple(self.screens), self.beacon_enabled(), self.settings["icon"],
                         hooks_status()["ours"], hooks_status()["curl"],
                         self.settings["host"], startup_enabled(),
-                        tuple(self.meetings.summary()) if self.meetings else ())
+                        tuple(self.meetings.summary()) if self.meetings else (),
+                        self.discord_screen, self.discord_key())
         self.tick += 1
         if icon_key != self.icon_key:
             self.icon_key = icon_key
@@ -511,6 +617,7 @@ class TrayApp:
                     self.poll()
                     next_poll = now + POLL_SECS
                 self.beacon_tick(now)
+                self.discord_tick()
                 self.refresh_ui()
             except Exception:
                 log.exception("worker")
@@ -557,6 +664,17 @@ class TrayApp:
                 yield Item(f"    {line}", None, enabled=False)
             if "meet" in installed:
                 yield Item("Meet browser extension...", self.on_meet_extension)
+        if self.discord and self.discord_screen:
+            d = self.discord
+            yield Menu.SEPARATOR
+            yield Item("Discord", None, enabled=False)
+            for line in d.summary():
+                yield Item(f"    {line}", None, enabled=False)
+            yield Item("Set up Discord app...", self.on_discord_setup)
+            yield Item("Sign in to Discord", self.on_discord_sign_in,
+                       visible=lambda _: d.set_up and (d.signed_out or bool(d.waiting)))
+            yield Item("Sign out of Discord", self.on_discord_sign_out,
+                       visible=lambda _: d.set_up and not d.signed_out and not d.waiting)
         yield Menu.SEPARATOR
         yield Item("Refresh", lambda: self.poll_soon.set())
         yield Item("Quit", self.on_quit)
@@ -578,6 +696,34 @@ class TrayApp:
             return
         self.notify("In Chrome or Edge, open chrome://extensions (edge://extensions), turn on "
                     "Developer mode, choose Load unpacked, and pick this folder.")
+
+    def on_discord_setup(self):
+        if self.dialog_open:
+            return
+        self.dialog_open = True
+        threading.Thread(target=self.ask_discord_app, daemon=True).start()
+
+    def ask_discord_app(self):
+        try:
+            cfg = discord_helper.load_config()
+            got = discord_app_dialog(cfg.get("client_id") or "", bool(cfg.get("client_secret")))
+        except Exception:
+            log.exception("Discord app dialog")
+            got = None
+        finally:
+            self.dialog_open = False
+        if got:
+            self.settings["discord_hint"] = True
+            save_settings(self.settings)
+            self.discord.set_app(*got)  # Discord asks you to Authorize it next
+
+    def on_discord_sign_in(self):
+        self.discord.sign_in()
+
+    def on_discord_sign_out(self):
+        self.discord.sign_out()
+        self.notify("Signed out of Discord: this PC stops feeding the display's Discord screen "
+                    "until you sign in again.")
 
     def on_mode(self, what):
         def switch():
@@ -661,6 +807,8 @@ class TrayApp:
             self.send_beacon(False)  # don't leave the display stuck on "working"
         if self.meetings:
             self.meetings.stop()
+        if self.discord:
+            self.discord.stop()
         self.icon.stop()
 
     def setup(self, icon):
@@ -668,6 +816,8 @@ class TrayApp:
         threading.Thread(target=self.worker, daemon=True, name="worker").start()
         if self.meetings:
             self.meetings.start()
+        if self.discord:
+            self.discord.start()
 
 
 def single_instance():
