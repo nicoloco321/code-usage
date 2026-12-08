@@ -681,6 +681,14 @@ Windows, shared with the tray). `--setup` asks for a new ID and secret;
 hasn't approved, which is you. The messages come from your voice channel's server, or the one you
 name in the screen's settings when you're not in voice.
 
+The helper sends each message's text with Discord's own styling (bold,
+italics, code, spoilers, mentions, quotes, lists, bots' cards, the server's
+emoji) and its GIFs and pictures, and the screen draws them the way Discord
+does. The display fetches the pictures from Discord, Tenor and GIPHY itself,
+and plays the GIFs with Pillow (`python3-pil`: Raspberry Pi OS has it, and
+`pi/install.sh` makes sure). Spoilers, and what Discord marks explicit, stay
+hidden; the screen's **Show GIFs and pictures** setting hides the rest.
+
 ## Customizing
 
 - **Mascot** — pixel grid in [mascot.h](firmware/src/mascot.h); edit the

@@ -502,6 +502,303 @@ def plain(msg, names):
     return (" ".join([s] + extra).strip() or "...")[:300]
 
 
+# ---------------------------------------------------------------- what's said, as Discord draws it
+#
+# "rich": a message's text as blocks, each {"k": kind, "s": spans}, for the
+# screen to draw the way Discord does:
+#   kind  "p" text, "h1" "h2" "h3" headings, "sub" small grey (-#), "li" a list
+#         item ("n": its bullet or number, "lv": how deep), "code" a code
+#         block, "embed" a bot's card ("c": its colour); "q": 1 if quoted (>)
+#   span  {"t": text} with any of "b" bold, "i" italic, "u" underlined,
+#         "x" struck through, "c" code, "p" spoiler, "m" a mention, "l" a
+#         link, "d" a timestamp; or {"e": id, "n": ":name:", "a": 1 if it
+#         moves} for a server's own emoji
+# "media": what's pictured under it, {"k": "gif" | "img" | "video" | "file",
+#   "u": where it is, "w", "h": its size, "n": a file's name, "v": 1 for a
+#   play button, "s": 1 to keep it hidden: a spoiler, or what Discord marks
+#   explicit}
+# Discord's own message text stays in "text", for screens that predate these.
+
+RICH_CHARS = 700     # characters of a message's text sent with its styling
+MAX_MEDIA = 4
+MAX_GIF_BYTES = 8_000_000  # a bigger GIF goes as its first frame, from Discord's media proxy
+
+FENCE = re.compile(r"```(?:[\w+#.-]*\n)?([\s\S]*?)```")
+HEADING = re.compile(r"(#{1,3}) +(\S.*)$")
+SUBTEXT = re.compile(r"-# +(\S.*)$")
+LISTED = re.compile(r"( *)([-*]|\d{1,3}\.) +(\S.*)$")
+INLINE = (  # tried in order at each point of the text: simple-markdown's rules, Discord's way
+    ("escape", re.compile(r"\\([^0-9A-Za-z\s])")),
+    ("code", re.compile(r"(`+)([\s\S]*?[^`])\1(?!`)")),
+    ("emoji", re.compile(r"<(a?):(\w{2,32}):(\d{15,25})>")),
+    ("user", re.compile(r"<@!?(\d+)>")),
+    ("role", re.compile(r"<@&(\d+)>")),
+    ("channel", re.compile(r"<#(\d+)>")),
+    ("command", re.compile(r"</([\w -]{1,32}):\d+>")),
+    ("time", re.compile(r"<t:(-?\d{1,13})(?::([tTdDfFR]))?>")),
+    ("everyone", re.compile(r"@(everyone|here)\b")),
+    ("masked", re.compile(r"\[([^\[\]\n]+)\]\(<?(https?://[^\s()<>]+)>?\)")),
+    ("angle", re.compile(r"<(https?://[^\s>]+)>")),
+    ("url", re.compile(r"https?://[^\s<]+[^<.,:;\"')\]\s]")),
+    ("spoiler", re.compile(r"\|\|([\s\S]+?)\|\|")),
+    ("strong", re.compile(r"\*\*([\s\S]+?)\*\*(?!\*)")),
+    ("u", re.compile(r"__([\s\S]+?)__(?!_)")),
+    ("em", re.compile(r"\*(?=\S)((?:\*\*|\\[\s\S]|\s+(?:\\[\s\S]|[^\s*\\]|\*\*)|[^\s*\\])+?)\*(?!\*)"
+                      r"|(?<!\w)_((?:__|\\[\s\S]|[^\\_])+?)_(?!\w)")),
+    ("strike", re.compile(r"~~([\s\S]+?)~~")),
+)
+WRAPS = {"spoiler": "p", "strong": "b", "u": "u", "em": "i", "strike": "x"}
+SPECIAL = re.compile(r"[\\`<@\[|*_~]|https?://")
+
+
+def stamp(secs, style):
+    """A <t:...> timestamp as Discord shows it, in this computer's time."""
+    t = time.localtime(secs)
+    clock = time.strftime("%I:%M %p", t).lstrip("0")
+    if style == "R":
+        ago = time.time() - secs
+        n, unit = next(((int(abs(ago) // s), u) for s, u in ((31536000, "year"), (2592000, "month"), (86400, "day"),
+                                                              (3600, "hour"), (60, "minute"), (1, "second"))
+                        if abs(ago) >= s), (0, "second"))
+        words = f"{n} {unit}{'' if n == 1 else 's'}"
+        return f"{words} ago" if ago >= 0 else f"in {words}"
+    day = f"{time.strftime('%B', t)} {t.tm_mday}, {t.tm_year}"
+    return {"t": clock, "T": time.strftime("%I:%M:%S %p", t).lstrip("0"),
+            "d": f"{t.tm_mon}/{t.tm_mday}/{t.tm_year}", "D": day,
+            "F": f"{time.strftime('%A', t)}, {day} {clock}"}.get(style, f"{day} {clock}")
+
+
+class Rich:
+    """A message's text cut into Discord's blocks and spans (see above)."""
+
+    def __init__(self, msg, names):
+        self.names = names
+        self.people = {u.get("id"): person(u) for u in msg.get("mentions") or [] if isinstance(u, dict)}
+        self.left = RICH_CHARS
+
+    def blocks(self, content):
+        out, pos = [], 0
+        for m in FENCE.finditer(content):
+            self.text_blocks(content[pos:m.start()], out)
+            code = m.group(1).strip("\n").replace("\t", "    ")
+            if code.strip() and self.left > 0:
+                self.left -= len(code)
+                out.append({"k": "code", "s": [{"t": code[:max(40, len(code) + self.left)]}]})
+            pos = m.end()
+        self.text_blocks(content[pos:], out)
+        return [b for b in out if b["s"]]
+
+    def text_blocks(self, part, out):
+        rest_quoted, para = False, None  # para: (quoted, [lines]), the paragraph being gathered
+
+        def flush():
+            if para and "".join(para[1]).strip():
+                text = re.sub(r"\n{3,}", "\n\n", "\n".join(para[1]).strip("\n"))
+                out.append(self.block("p", text, para[0]))
+
+        for line in part.split("\n"):
+            quoted = rest_quoted
+            if not quoted:
+                if line.startswith(">>> "):
+                    quoted = rest_quoted = True
+                    line = line[4:]
+                elif line.startswith("> ") or line == ">":
+                    quoted, line = True, line[2:]
+            heading, sub, item = HEADING.match(line), SUBTEXT.match(line), LISTED.match(line)
+            if heading or sub or item:
+                flush()
+                para = None
+                if heading:
+                    out.append(self.block(f"h{len(heading.group(1))}", heading.group(2), quoted))
+                elif sub:
+                    out.append(self.block("sub", sub.group(1), quoted))
+                else:
+                    mark = "•" if item.group(2) in "-*" else item.group(2)
+                    out.append(dict(self.block("li", item.group(3), quoted), n=mark,
+                                    lv=min(len(item.group(1)) // 2, 2)))
+            elif para and para[0] == quoted:
+                para[1].append(line)
+            else:
+                flush()
+                para = (quoted, [line])
+        flush()
+
+    def block(self, kind, text, quoted=False):
+        spans = []
+        self.inline(text, frozenset(), spans)
+        out = {"k": kind, "s": spans}
+        if quoted:
+            out["q"] = 1
+        return out
+
+    def add(self, spans, text, flags):
+        if not text or self.left <= 0:
+            return
+        if len(text) > self.left:
+            text = text[:self.left].rstrip() + "…"
+        self.left -= len(text)
+        last = spans[-1] if spans else None
+        if last and "t" in last and set(last) - {"t"} == flags:
+            last["t"] += text
+        else:
+            spans.append({"t": text, **{f: 1 for f in sorted(flags)}})
+
+    def inline(self, s, flags, spans):
+        i = 0
+        while i < len(s) and self.left > 0:
+            for name, rx in INLINE:
+                m = rx.match(s, i)
+                if m:
+                    break
+            else:
+                nxt = SPECIAL.search(s, i + 1)
+                j = nxt.start() if nxt else len(s)
+                self.add(spans, s[i:j], flags)
+                i = j
+                continue
+            i = m.end()
+            if name in WRAPS:
+                self.inline(next(g for g in m.groups() if g is not None), flags | {WRAPS[name]}, spans)
+            elif name == "escape":
+                self.add(spans, m.group(1), flags)
+            elif name == "code":
+                self.add(spans, m.group(2).replace("\n", " "), flags | {"c"})
+            elif name == "emoji":
+                self.left -= 2
+                spans.append({"e": m.group(3), "n": f":{m.group(2)}:", **({"a": 1} if m.group(1) else {})})
+            elif name == "user":
+                self.add(spans, "@" + self.people.get(m.group(1), "someone"), flags | {"m"})
+            elif name == "role":
+                self.add(spans, "@role", flags | {"m"})
+            elif name == "channel":
+                self.add(spans, "#" + (self.names.get(m.group(1)) or "channel"), flags | {"m"})
+            elif name == "command":
+                self.add(spans, "/" + m.group(1), flags | {"m"})
+            elif name == "time":
+                self.add(spans, stamp(int(m.group(1)), m.group(2) or "f"), flags | {"d"})
+            elif name == "everyone":
+                self.add(spans, "@" + m.group(1), flags | {"m"})
+            elif name == "masked":
+                self.add(spans, m.group(1), flags | {"l"})
+            else:  # a link: as it's written
+                self.add(spans, m.group(1) if name == "angle" else m.group(0), flags | {"l"})
+
+
+def embed_block(e, names):
+    """A bot's card: its title, then what it says (Discord's markdown), then its fields."""
+    r = Rich({}, names)
+    spans = []
+    title = " ".join(str(e.get("title") or (e.get("author") or {}).get("name") or "").split())
+    if title:
+        r.add(spans, title[:120], frozenset({"b", "l"} if e.get("url") and e.get("title") else {"b"}))
+    lines = [str(e.get("description") or "")] + [f"**{f.get('name') or ''}** {f.get('value') or ''}"
+                                                 for f in (e.get("fields") or [])[:3] if isinstance(f, dict)]
+    for text in lines:
+        text = text.strip()
+        if text and r.left > 0:
+            if spans:
+                r.add(spans, "\n", frozenset())
+            r.inline(text, frozenset(), spans)
+    color = e.get("color")
+    out = {"k": "embed", "s": spans}
+    if isinstance(color, int):
+        out["c"] = f"#{color & 0xFFFFFF:06x}"
+    return out if spans else None
+
+
+def rich(msg, names):
+    """The message's text, as blocks of styled spans (see above); [] if it has none."""
+    content = msg.get("content") or ""
+    # (a message that's only a GIF's or a picture's link shows the picture alone, as in Discord)
+    pictured = {e.get("url") for e in msg.get("embeds") or [] if isinstance(e, dict) and
+                (e.get("type") in ("gifv", "image") or e.get("type") == "video" and not e.get("title"))}
+    blocks = [] if content.strip() in pictured else Rich(msg, names).blocks(content)
+    for e in msg.get("embeds") or []:
+        if isinstance(e, dict) and e.get("type") not in ("gifv", "image") and len(blocks) < 12:
+            card = embed_block(e, names)
+            if card:
+                blocks.append(card)
+    return blocks
+
+
+IMAGE_NAME = re.compile(r"\.(png|jpe?g|gif|webp)$", re.I)
+VIDEO_NAME = re.compile(r"\.(mp4|mov|webm|m4v)$", re.I)
+
+
+def sized(thing):
+    thing = thing if isinstance(thing, dict) else {}
+    return {"w": int(thing.get("width") or 0), "h": int(thing.get("height") or 0)}
+
+
+def gif_of(e):
+    """A GIF service's link (Tenor, GIPHY) -> its small GIF, or None. Discord
+    sends their GIFs as videos, with a still picture."""
+    for key in ("thumbnail", "video"):
+        url = (e.get(key) or {}).get("url") or ""
+        m = re.match(r"https://media\.tenor\.com/([\w-]+)/([\w.%-]+?)\.\w+$", url)
+        if m and len(m.group(1)) > 5:  # (its last five letters say which version: AAAAM is "tinygif")
+            return f"https://media.tenor.com/{m.group(1)[:-5]}AAAAM/{m.group(2)}.gif"
+        m = re.match(r"https://(?:media\d?|i)\.giphy\.com/media/(?:v1\.[\w-]+/)?(\w+)/", url)
+        if m:
+            return f"https://media.giphy.com/media/{m.group(1)}/200w.gif"
+    return None
+
+
+EXPLICIT = 1 << 4  # an attachment's or embedded picture's flag: Discord found it explicit
+SPOILED = 1 << 3   # an attachment's: marked a spoiler
+
+
+def media_of(msg):
+    """What's pictured in a message: its GIFs and pictures, a video's still,
+    a file's name (see above)."""
+    out = []
+    hidden = " ".join(re.findall(r"\|\|([\s\S]+?)\|\|", msg.get("content") or ""))  # (links in a spoiler)
+    for a in msg.get("attachments") or []:
+        if not isinstance(a, dict):
+            continue
+        kind, name = str(a.get("content_type") or ""), str(a.get("filename") or "file")
+        secret = name.startswith("SPOILER_") or bool(int(a.get("flags") or 0) & (SPOILED | EXPLICIT))
+        start = len(out)
+        if kind.startswith("image") or IMAGE_NAME.search(name):
+            gif = kind == "image/gif" or name.lower().endswith(".gif")
+            if gif and int(a.get("size") or 0) <= MAX_GIF_BYTES:
+                out.append({"k": "gif", "u": a.get("url") or a.get("proxy_url"), **sized(a)})
+            else:
+                out.append({"k": "img", "u": a.get("proxy_url") or a.get("url"), **sized(a)})
+        elif kind.startswith("video") or VIDEO_NAME.search(name):
+            still = a.get("proxy_url") or ""
+            out.append({"k": "video", "u": still + ("&" if "?" in still else "?") + "format=jpeg" if still else "",
+                        "n": name[:60], "v": 1, **sized(a)})
+        else:
+            out.append({"k": "file", "n": name[:60]})
+        if secret:
+            for m in out[start:]:
+                m["s"] = 1
+    for e in msg.get("embeds") or []:
+        if not isinstance(e, dict):
+            continue
+        thumb, image = e.get("thumbnail") or {}, e.get("image") or {}
+        secret = bool(e.get("url") and e["url"] in hidden) or any(
+            int((e.get(k) or {}).get("flags") or 0) & EXPLICIT for k in ("thumbnail", "image", "video"))
+        start = len(out)
+        if e.get("type") == "gifv":
+            gif = gif_of(e)
+            if gif:
+                out.append({"k": "gif", "u": gif, **sized(e.get("video") or thumb)})
+            elif thumb:
+                out.append({"k": "img", "u": thumb.get("proxy_url") or thumb.get("url"), **sized(thumb)})
+        elif e.get("type") == "image" and thumb:
+            url = thumb.get("proxy_url") or thumb.get("url") or ""
+            out.append({"k": "gif" if ".gif" in url.split("?")[0].lower() else "img", "u": url, **sized(thumb)})
+        elif image or (e.get("type") == "video" and thumb):
+            pic = image or thumb
+            out.append({"k": "img", "u": pic.get("proxy_url") or pic.get("url"), **sized(pic),
+                        **({"v": 1} if e.get("type") == "video" else {})})
+        if secret:
+            for m in out[start:]:
+                m["s"] = 1
+    return [m for m in out if m["k"] in ("file", "video") or m.get("u")][:MAX_MEDIA]
+
 
 class Watcher:
     """Follows Discord once signed in: your voice channel and who's talking in
@@ -664,10 +961,17 @@ class Watcher:
             color = f"#{color:06x}"
         mentioned = bool(msg.get("mention_everyone")) or any(
             isinstance(u, dict) and u.get("id") == self.me["id"] for u in msg.get("mentions") or [])
-        return {"id": msg["id"], "channel": self.names.get(cid, ""), "cid": cid,
-                "author": person(msg.get("author"), msg.get("nick")),
-                "color": color if isinstance(color, str) and COLOR.fullmatch(color) else None,
-                "text": plain(msg, self.names), "t": when(msg.get("timestamp")), "mention": mentioned}
+        out = {"id": msg["id"], "channel": self.names.get(cid, ""), "cid": cid,
+               "author": person(msg.get("author"), msg.get("nick")),
+               "color": color if isinstance(color, str) and COLOR.fullmatch(color) else None,
+               "text": plain(msg, self.names), "t": when(msg.get("timestamp")), "mention": mentioned}
+        try:  # (Discord's way: styled text, GIFs and pictures)
+            out.update(rich=rich(msg, self.names), media=media_of(msg))
+        except Exception:  # (a message it can't make out still shows as plain text)
+            log.exception("discord: couldn't style message %s", msg.get("id"))
+        if msg.get("edited_timestamp"):
+            out["edited"] = 1
+        return out
 
     # -- what Discord tells us
     def handle(self, event):

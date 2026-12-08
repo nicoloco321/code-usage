@@ -64,8 +64,9 @@ pygame2() { python3 -c 'import sys, pygame; sys.exit(pygame.version.vernum[0] < 
 
 say "Installing pygame and fonts"
 sudo apt-get update
-# libsdl2-ttf is pygame's text renderer; pip builds of pygame don't bundle it
-sudo apt-get install -y fonts-dejavu-core avahi-daemon libsdl2-ttf-2.0-0
+# libsdl2-ttf is pygame's text renderer; pip builds of pygame don't bundle it.
+# Pillow (python3-pil) plays GIFs, which pygame can't: the Discord screen's
+sudo apt-get install -y fonts-dejavu-core avahi-daemon libsdl2-ttf-2.0-0 python3-pil
 pygame2 || sudo apt-get install -y python3-pygame
 if ! pygame2; then
   # Bullseye packages pygame 1.9; piwheels has pygame 2 built against its SDL2
